@@ -1,0 +1,23 @@
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+DATA_RAW = PROJECT_ROOT / "data" / "raw" / "mimic-iii-clinical-database-demo-1.4"
+DATA_PROCESSED = PROJECT_ROOT / "data" / "processed"
+
+PATH_PATIENTS = str(DATA_RAW / "PATIENTS.csv")
+PATH_ADMISSIONS = str(DATA_RAW / "ADMISSIONS.csv")
+PATH_ICUSTAYS = str(DATA_RAW / "ICUSTAYS.csv")
+PATH_DIAGNOSES_ICD = str(DATA_RAW / "DIAGNOSES_ICD.csv")
+PATH_D_ICD_DIAGNOSES = str(DATA_RAW / "D_ICD_DIAGNOSES.csv")
+PATH_PRESCRIPTIONS = str(DATA_RAW / "PRESCRIPTIONS.csv")
+PATH_CHARTEVENTS = str(DATA_RAW / "CHARTEVENTS.csv")
+PATH_LABEVENTS = str(DATA_RAW / "LABEVENTS.csv")
+PATH_OUTPUTEVENTS = str(DATA_RAW / "OUTPUTEVENTS.csv")
+
+PATH_NDC_TO_ATC3 = str(DATA_RAW / "ndc_to_atc3.csv")
+
+PATH_SEQUENCES = str(DATA_PROCESSED / "mimic_demo_sequences.npz")
+
+HOURS_PER_BIN = 24
+MIN_AGE_YEARS = 18
+MAX_MISSING_VARS = 10

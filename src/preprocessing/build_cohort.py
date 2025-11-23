@@ -2,21 +2,33 @@ import os
 import re
 from pyspark.sql import functions as F
 from pyspark.sql import types as T
+from sklearn.impute import KNNImputer
+import numpy as np
 
 from src.spark_utils import get_spark
 
 RAW_DIR = "data/raw/mimic-iii-clinical-database-1.4"
 
-OUT_DIR = "data/processed/cohort_24h_atc"
+OUT_DIR = "data/processed/cohort_24h_srl_rnn"
 
 TOP_K_DX = 2000
 TOP_K_MEDS = 180
 
 AUX_ATC_MAP_PATH = "data/aux/ndc_to_atc3.csv"
 
-# these are the CHARTEVENTS itemids for height/weights
-HEIGHT_ITEMIDS = [226707, 920]
-WEIGHT_ITEMIDS = [226512, 763, 3581]
+PHYSIO_VARS = [
+    "sysbp",
+    "diasbp",
+    "heart_rate",
+    "resp_rate",
+    "spo2",
+    "temperature",
+    "fio2",
+    "glucose",
+    "ph",
+    "gcs",
+    "urine_output",
+]
 
 def normalize_cols(df):
     return df.toDF(*[c.lower() for c in df.columns])
@@ -96,10 +108,26 @@ def load_tables(spark):
         chartevents = read_table(spark, "CHARTEVENTS")
         if "charttime" in chartevents.columns:
             chartevents = chartevents.withColumn("charttime", F.to_timestamp("charttime"))
-        print("Loaded CHARTEVENTS for height/weight.")
+        print("Loaded CHARTEVENTS.")
     except Exception as e:
         print(f"WARNING: could not load CHARTEVENTS: {e}")
         chartevents = None
+
+    try:
+        outputevents = read_table(spark, "OUTPUTEVENTS")
+        if "charttime" in outputevents.columns:
+            outputevents = outputevents.withColumn("charttime", F.to_timestamp("charttime"))
+        print("Loaded OUTPUTEVENTS.")
+    except Exception as e:
+        print(f"WARNING: could not load OUTPUTEVENTS: {e}")
+        outputevents = None
+
+    try:
+        d_items = read_table(spark, "D_ITEMS")
+        print("Loaded D_ITEMS.")
+    except Exception as e:
+        print(f"WARNING: could not load D_ITEMS: {e}")
+        d_items = None
 
     try:
         atc_map = (
@@ -108,8 +136,7 @@ def load_tables(spark):
                  .option("inferSchema", "true")
                  .csv(AUX_ATC_MAP_PATH)
         )
-        atc_map = normalize_cols(atc_map)
-
+        atc_map = normalize_cols(atc_map)  # ensure ndc, atc3
         if "ndc" in prx.columns and "ndc" in atc_map.columns:
             prx = prx.join(atc_map.select("ndc", "atc3"), on="ndc", how="left")
             print("Joined PRESCRIPTIONS with NDC→ATC3 mapping.")
@@ -118,14 +145,13 @@ def load_tables(spark):
     except Exception as e:
         print(f"WARNING: could not load ATC3 mapping from {AUX_ATC_MAP_PATH}: {e}")
 
-    return adm, pat, dx, prx, chartevents
-
+    return adm, pat, dx, prx, chartevents, outputevents, d_items
 
 def build_admission_base(adm, pat):
-    # builds static features for every 24 hours of each admission
     base = (
         adm.select(
-            "subject_id", "hadm_id", "admittime", "dischtime",
+            "subject_id", "hadm_id",
+            "admittime", "dischtime",
             "religion", "language", "marital_status", "ethnicity",
             "hospital_expire_flag", "deathtime"
         )
@@ -140,6 +166,7 @@ def build_admission_base(adm, pat):
         "age",
         F.floor(F.months_between("admittime", "dob") / 12.0)
     )
+
     base = base.filter(F.col("age") >= 18)
 
     if "hospital_expire_flag" in base.columns:
@@ -161,9 +188,11 @@ def build_admission_base(adm, pat):
     )
 
     static = base.select(
-        "subject_id", "hadm_id", "admittime", "dischtime",
-        "gender", "age", "religion", "language", "marital_status",
-        "ethnicity", "in_hospital_death", "los_hours", "los_days"
+        "subject_id", "hadm_id",
+        "admittime", "dischtime",
+        "gender", "age",
+        "religion", "language", "marital_status", "ethnicity",
+        "in_hospital_death", "los_hours", "los_days"
     )
 
     static = (
@@ -174,28 +203,38 @@ def build_admission_base(adm, pat):
 
     return static
 
-def build_height_weight(static, chartevents):
+HEIGHT_ITEMIDS = [226707, 920]
+WEIGHT_ITEMIDS = [226512, 763, 3581]
+
+
+def build_height_weight(static, chartevents, d_items):
     if chartevents is None:
         return None, None
 
-    ce = (
-        chartevents.select("subject_id", "hadm_id", "charttime", "itemid", "valuenum")
-                   .filter(F.col("itemid").isin(HEIGHT_ITEMIDS + WEIGHT_ITEMIDS))
-                   .filter(F.col("valuenum").isNotNull())
-    )
+    ce = chartevents
+    if d_items is not None:
+        d_sub = d_items.select("itemid", F.lower("label").alias("label_lc"))
+        ce = ce.join(d_sub, on="itemid", how="left")
+    else:
+        ce = ce.withColumn("label_lc", F.lit(None).cast("string"))
 
-    # take the avg height and weight per admission
-    height = (
-        ce.filter(F.col("itemid").isin(HEIGHT_ITEMIDS))
-          .groupBy("subject_id", "hadm_id")
-          .agg(F.avg("valuenum").alias("height_cm"))
+    ce = ce.select(
+        "subject_id", "hadm_id", "charttime", "itemid", "valuenum", "label_lc"
+    ).filter(F.col("valuenum").isNotNull())
+
+    height_cond = (
+        (F.col("itemid").isin(HEIGHT_ITEMIDS)) |
+        (F.col("label_lc").like("%height%"))
+    )
+    weight_cond = (
+        (F.col("itemid").isin(WEIGHT_ITEMIDS)) |
+        (F.col("label_lc").like("%weight%"))
     )
 
     admit_times = static.select("subject_id", "hadm_id", "admittime").dropDuplicates()
 
-    weight_events = (
-        ce.filter(F.col("itemid").isin(WEIGHT_ITEMIDS))
-          .join(admit_times, ["subject_id", "hadm_id"], "inner")
+    ce_hw = (
+        ce.join(admit_times, ["subject_id", "hadm_id"], "inner")
           .withColumn(
               "hours_from_admit",
               (F.unix_timestamp("charttime") - F.unix_timestamp("admittime")) / 3600.0
@@ -207,12 +246,19 @@ def build_height_weight(static, chartevents):
           )
     )
 
-    weight = (
-        weight_events.groupBy("subject_id", "hadm_id", "day_index")
-                     .agg(F.avg("valuenum").alias("weight_kg"))
+    height_df = (
+        ce_hw.filter(height_cond)
+             .groupBy("subject_id", "hadm_id")
+             .agg(F.avg("valuenum").alias("height_cm"))
     )
 
-    return height, weight
+    weight_df = (
+        ce_hw.filter(weight_cond)
+             .groupBy("subject_id", "hadm_id", "day_index")
+             .agg(F.avg("valuenum").alias("weight_kg"))
+    )
+
+    return height_df, weight_df
 
 def build_dx_features(dx):
     if "icd9_code" in dx.columns:
@@ -248,7 +294,6 @@ def build_dx_features(dx):
     return dx_pivot, top_dx
 
 def build_medication_actions(prx):
-    # try conversion to atc3 first
     if "atc3" in prx.columns:
         prx_atc = prx.filter(F.col("atc3").isNotNull())
         if prx_atc.count() > 0:
@@ -265,7 +310,6 @@ def build_medication_actions(prx):
         else:
             print("WARNING: 'atc3' column present but all null; falling back to raw drugs.")
 
-    # if the conversion failed or no atc3 column, use raw drugs
     lower = [c.lower() for c in prx.columns]
     if "drug" in lower:
         med_col = prx.columns[lower.index("drug")]
@@ -331,7 +375,130 @@ def build_medications_daily(prx_top, med_col, static):
     print(f"med_daily: rows={med_daily.count()}, cols={len(med_daily.columns)}")
     return med_daily
 
-def build_episodes(static, dx_pivot, med_daily, height_df, weight_df):
+def build_physio_daily(static, chartevents, outputevents, d_items):
+    if chartevents is None and outputevents is None:
+        return None, []
+
+    admit_times = static.select("subject_id", "hadm_id", "admittime").dropDuplicates()
+
+    if chartevents is not None:
+        ce = chartevents
+        if d_items is not None:
+            d_sub = d_items.select("itemid", F.lower("label").alias("label_lc"))
+            ce = ce.join(d_sub, on="itemid", how="left")
+        else:
+            ce = ce.withColumn("label_lc", F.lit(None).cast("string"))
+
+        ce = ce.select(
+            "subject_id", "hadm_id", "charttime",
+            "itemid", "valuenum", "label_lc"
+        ).filter(F.col("valuenum").isNotNull())
+
+        ce = ce.withColumn(
+            "physio_var",
+            F.when(F.col("label_lc").like("%systolic%bp%"), "sysbp")
+             .when(F.col("label_lc").like("%systolic blood pressure%"), "sysbp")
+             .when(F.col("label_lc").like("%diastolic%bp%"), "diasbp")
+             .when(F.col("label_lc").like("%diastolic blood pressure%"), "diasbp")
+             .when(F.col("label_lc").like("%heart rate%"), "heart_rate")
+             .when(F.col("label_lc").like("%respiratory rate%"), "resp_rate")
+             .when(F.col("label_lc").like("%spo2%"), "spo2")
+             .when(F.col("label_lc").like("%o2 saturation%"), "spo2")
+             .when(F.col("label_lc").like("%temperature%"), "temperature")
+             .when(F.col("label_lc").like("%fio2%"), "fio2")
+             .when(F.col("label_lc").like("%fraction inspired oxygen%"), "fio2")
+             .when(F.col("label_lc").like("%glucose%"), "glucose")
+             .when(F.col("label_lc").like("%ph %"), "ph")
+             .when(F.col("label_lc").like("ph"), "ph")
+             .when(F.col("label_lc").like("%glasgow coma%"), "gcs")
+             .otherwise(F.lit(None))
+        )
+
+        ce = ce.filter(F.col("physio_var").isNotNull())
+
+        ce = (
+            ce.join(admit_times, ["subject_id", "hadm_id"], "inner")
+              .withColumn(
+                  "hours_from_admit",
+                  (F.unix_timestamp("charttime") - F.unix_timestamp("admittime")) / 3600.0
+              )
+              .filter(F.col("hours_from_admit") >= 0)
+              .withColumn(
+                  "day_index",
+                  F.floor(F.col("hours_from_admit") / 24.0).cast("int")
+              )
+        )
+
+        ce_physio = (
+            ce.groupBy("subject_id", "hadm_id", "day_index", "physio_var")
+              .agg(F.avg("valuenum").alias("value"))
+        )
+
+        physio_pivot = (
+            ce_physio.groupBy("subject_id", "hadm_id", "day_index")
+                     .pivot("physio_var")
+                     .agg(F.first("value"))
+        )
+    else:
+        physio_pivot = None
+
+    if outputevents is not None:
+        oe = outputevents
+        if d_items is not None:
+            d_sub = d_items.select("itemid", F.lower("label").alias("label_lc"))
+            oe = oe.join(d_sub, on="itemid", how="left")
+        else:
+            oe = oe.withColumn("label_lc", F.lit(None).cast("string"))
+
+        oe = oe.select(
+            "subject_id", "hadm_id", "charttime",
+            "itemid", "value", "label_lc"
+        ).filter(F.col("value").isNotNull())
+
+        oe = oe.filter(F.col("label_lc").like("%urine%"))
+
+        oe = (
+            oe.join(admit_times, ["subject_id", "hadm_id"], "inner")
+              .withColumn(
+                  "hours_from_admit",
+                  (F.unix_timestamp("charttime") - F.unix_timestamp("admittime")) / 3600.0
+              )
+              .filter(F.col("hours_from_admit") >= 0)
+              .withColumn(
+                  "day_index",
+                  F.floor(F.col("hours_from_admit") / 24.0).cast("int")
+              )
+        )
+
+        urine_daily = (
+            oe.groupBy("subject_id", "hadm_id", "day_index")
+              .agg(F.sum("value").alias("urine_output"))
+        )
+    else:
+        urine_daily = None
+
+    if physio_pivot is not None and urine_daily is not None:
+        physio_daily = physio_pivot.join(
+            urine_daily,
+            on=["subject_id", "hadm_id", "day_index"],
+            how="outer"
+        )
+    elif physio_pivot is not None:
+        physio_daily = physio_pivot
+    elif urine_daily is not None:
+        physio_daily = urine_daily
+    else:
+        return None, []
+
+    physio_daily = physio_daily.toDF(*sanitize_columns_unique(physio_daily.columns))
+
+    physio_cols_present = [c for c in physio_daily.columns
+                           if c not in ("subject_id", "hadm_id", "day_index")]
+
+    print(f"Physio daily: rows={physio_daily.count()}, physio_cols={len(physio_cols_present)}")
+    return physio_daily, physio_cols_present
+
+def build_episode_raw(static, dx_pivot, med_daily, height_df, weight_df, physio_daily):
     episode = static
 
     if dx_pivot is not None:
@@ -340,26 +507,91 @@ def build_episodes(static, dx_pivot, med_daily, height_df, weight_df):
     if med_daily is not None:
         episode = episode.join(med_daily, on=["subject_id", "hadm_id", "day_index"], how="left")
 
+    if physio_daily is not None:
+        episode = episode.join(physio_daily, on=["subject_id", "hadm_id", "day_index"], how="left")
+
     if height_df is not None:
         episode = episode.join(height_df, on=["subject_id", "hadm_id"], how="left")
 
     if weight_df is not None:
         episode = episode.join(weight_df, on=["subject_id", "hadm_id", "day_index"], how="left")
 
-    id_cols = {"subject_id", "hadm_id", "day_index", "admittime", "dischtime"}
-    label_cols = {"in_hospital_death", "los_hours", "los_days"}
+    binary_like_cols = []
+    for f in episode.schema.fields:
+        if isinstance(f.dataType, (T.IntegerType, T.LongType, T.FloatType, T.DoubleType)):
+            if f.name not in ["age", "los_hours", "los_days", "height_cm", "weight_kg"]:
+                binary_like_cols.append(f.name)
 
-    numeric_cols = [
-        f.name for f in episode.schema.fields
-        if isinstance(f.dataType, (T.IntegerType, T.LongType, T.FloatType, T.DoubleType))
-        and f.name not in id_cols
+    if binary_like_cols:
+        episode = episode.na.fill(0.0, subset=binary_like_cols)
+
+    print(f"Raw episode (before KNN imputation): rows={episode.count()}, cols={len(episode.columns)}")
+    return episode
+
+def remove_sparse_admissions(episode, physio_cols):
+    if not physio_cols:
+        return episode
+
+    physio_cols = [c for c in physio_cols if c in episode.columns]
+    if not physio_cols:
+        return episode
+
+    agg_exprs = [
+        F.max(F.col(c).isNotNull().cast("int")).alias(f"{c}_obs")
+        for c in physio_cols
     ]
 
-    if numeric_cols:
-        means = episode.select([F.mean(c).alias(c) for c in numeric_cols]).collect()[0]
-        fill_dict = {c: means[c] for c in numeric_cols if means[c] is not None}
-        episode = episode.na.fill(fill_dict)
+    obs = episode.groupBy("subject_id", "hadm_id").agg(*agg_exprs)
 
+    missing_expr = None
+    for c in physio_cols:
+        col_obs = F.col(f"{c}_obs")
+        term = (1 - col_obs)
+        missing_expr = term if missing_expr is None else (missing_expr + term)
+
+    obs = obs.withColumn("missing_physio_vars", missing_expr)
+
+    good_ids = obs.filter(F.col("missing_physio_vars") <= 10).select("subject_id", "hadm_id")
+
+    filtered = episode.join(good_ids, on=["subject_id", "hadm_id"], how="inner")
+
+    print(
+        f"Removed sparse admissions: kept {filtered.select('subject_id','hadm_id').distinct().count()} "
+        f"admissions out of {episode.select('subject_id','hadm_id').distinct().count()}"
+    )
+
+    return filtered
+
+def knn_impute_physio(episode, physio_cols, n_neighbors=5):
+    physio_cols = [c for c in physio_cols if c in episode.columns]
+    if not physio_cols:
+        print("No physio columns for KNN imputation; skipping.")
+        return episode
+
+    cols = ["subject_id", "hadm_id", "day_index"] + physio_cols
+    pdf = episode.select(*cols).toPandas()
+
+    imputer = KNNImputer(n_neighbors=n_neighbors, weights="distance")
+    physio_array = imputer.fit_transform(pdf[physio_cols].values)
+
+    pdf_imputed = pdf.copy()
+    pdf_imputed[physio_cols] = physio_array
+
+    spark = episode.sparkSession
+    physio_imputed = spark.createDataFrame(pdf_imputed)
+
+    episode_wo_physio = episode.drop(*physio_cols)
+
+    episode_imputed = episode_wo_physio.join(
+        physio_imputed.select("subject_id", "hadm_id", "day_index", *physio_cols),
+        on=["subject_id", "hadm_id", "day_index"],
+        how="left"
+    )
+
+    print("Applied KNN imputation to physio variables.")
+    return episode_imputed
+
+def add_reward(episode):
     episode = episode.withColumn(
         "is_terminal",
         F.when(F.col("day_index") == F.col("los_days") - 1, 1).otherwise(0)
@@ -373,7 +605,6 @@ def build_episodes(static, dx_pivot, med_daily, height_df, weight_df):
         ).otherwise(0.0)
     )
 
-    print(f"Final episode: rows={episode.count()}, cols={len(episode.columns)}")
     return episode
 
 
@@ -392,6 +623,10 @@ def split_and_save(episode):
     val = episode.join(val_ids, ["subject_id", "hadm_id"])
     test = episode.join(test_ids, ["subject_id", "hadm_id"])
 
+    train = train.coalesce(8)
+    val = val.coalesce(4)
+    test = test.coalesce(4)
+
     train.write.mode("overwrite").parquet(f"{OUT_DIR}/train.parquet")
     val.write.mode("overwrite").parquet(f"{OUT_DIR}/val.parquet")
     test.write.mode("overwrite").parquet(f"{OUT_DIR}/test.parquet")
@@ -399,21 +634,40 @@ def split_and_save(episode):
     print("Saved train/val/test to", OUT_DIR)
 
 def main():
-    spark = get_spark("srl_dtr_mimic_preprocessing")
+    spark = get_spark("srl_rnn_mimic_preprocessing")
 
-    adm, pat, dx, prx, chartevents = load_tables(spark)
+    adm, pat, dx, prx, chartevents, outputevents, d_items = load_tables(spark)
 
     static = build_admission_base(adm, pat)
+
     dx_pivot, _ = build_dx_features(dx)
 
-    height_df, weight_df = build_height_weight(static, chartevents)
+    height_df, weight_df = build_height_weight(static, chartevents, d_items)
 
     prx_top, med_col, _ = build_medication_actions(prx)
     med_daily = build_medications_daily(prx_top, med_col, static)
 
-    episode = build_episodes(static, dx_pivot, med_daily, height_df, weight_df)
+    physio_daily, physio_cols_present = build_physio_daily(
+        static, chartevents, outputevents, d_items
+    )
+    episode_raw = build_episode_raw(
+        static, dx_pivot, med_daily,
+        height_df, weight_df,
+        physio_daily
+    )
 
-    split_and_save(episode)
+    episode_filtered = remove_sparse_admissions(episode_raw, physio_cols_present)
+
+    episode_imputed = knn_impute_physio(episode_filtered, physio_cols_present, n_neighbors=5)
+
+    episode_final = add_reward(episode_imputed)
+
+    print(
+        f"Final episode: rows={episode_final.count()}, "
+        f"cols={len(episode_final.columns)}"
+    )
+
+    split_and_save(episode_final)
 
     spark.stop()
 

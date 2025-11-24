@@ -13,7 +13,7 @@ class SparkParquetDataset(Dataset):
         self.disease_dim = disease_dim
         
         print(f"Loading data from {file_path}...")
-        
+
         if not os.path.exists(file_path):
             files = glob.glob(os.path.join(file_path, "part-*.parquet"))
             if not files:
@@ -34,18 +34,17 @@ class SparkParquetDataset(Dataset):
         
         if ref_diag_cols is not None:
             self.diag_cols = ref_diag_cols
-            print(f"  > Enforcing {len(self.diag_cols)} diagnosis columns from reference.")
         else:
             self.diag_cols = [c for c in df.columns if c not in known_cols and (c.isdigit() or c.startswith('v') or c.startswith('V'))]
-            print(f"  > Inferred {len(self.diag_cols)} diagnosis columns.")
+
 
         if ref_med_cols is not None:
             self.med_cols = ref_med_cols
-            print(f"  > Enforcing {len(self.med_cols)} medication columns from reference.")
         else:
             self.med_cols = [c for c in df.columns if c not in known_cols and c not in self.diag_cols]
-            print(f"  > Inferred {len(self.med_cols)} flattened medication columns.")
         
+        print(f"  > Vitals: {len(self.vital_cols)} | Diags: {len(self.diag_cols)} | Meds: {len(self.med_cols)}")
+
         df = df.sort_values(by=['hadm_id', 'day_index'])
         self.trajectories = []
         grouped = df.groupby('hadm_id')
@@ -67,7 +66,13 @@ class SparkParquetDataset(Dataset):
             
             vitals_seq = group.reindex(columns=self.vital_cols, fill_value=0).values.astype(np.float32)
             T = len(vitals_seq)
-            actions = group.reindex(columns=self.med_cols, fill_value=0).values.astype(np.float32)
+            
+            raw_actions = group.reindex(columns=self.med_cols, fill_value=0).values.astype(np.float32)
+
+            actions = np.zeros((T, self.action_dim), dtype=np.float32)
+
+            copy_width = min(raw_actions.shape[1], self.action_dim)
+            actions[:, :copy_width] = raw_actions[:, :copy_width]
 
             reward_seq = group['reward'].values.astype(np.float32).reshape(-1, 1)
             term_seq = group['is_terminal'].values.astype(np.float32).reshape(-1, 1)

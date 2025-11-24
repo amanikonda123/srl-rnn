@@ -4,8 +4,12 @@ import torch.optim as optim
 import torch.nn.functional as F
 import numpy as np
 
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
 class LSTMEncoder(nn.Module):
-    def __init__(self, state_dim, disease_dim, hidden_dim=256, disease_embed_dim=64):
+    def __init__(self, state_dim, disease_dim, hidden_dim=256, disease_embed_dim=64, num_heads=4):
         super(LSTMEncoder, self).__init__()
         
         self.disease_projector = nn.Linear(disease_dim, disease_embed_dim)
@@ -13,17 +17,38 @@ class LSTMEncoder(nn.Module):
         input_size = state_dim + disease_embed_dim
         self.lstm = nn.LSTM(input_size, hidden_dim, batch_first=True)
         
+        self.attention = nn.MultiheadAttention(
+            embed_dim=hidden_dim, 
+            num_heads=num_heads, 
+            batch_first=True
+        )
+
+        self.output_projector = nn.Linear(hidden_dim * 2, hidden_dim)
+        
     def forward(self, state, diagnosis):
         diag_emb = F.relu(self.disease_projector(diagnosis))
         
         T = state.size(1)
         diag_expanded = diag_emb.unsqueeze(1).repeat(1, T, 1)
-        
+
         fused_input = torch.cat([state, diag_expanded], dim=2)
+        lstm_output, _ = self.lstm(fused_input)
+
+        attn_mask = torch.triu(
+            torch.ones(T, T, device=state.device) * float('-inf'), diagonal=1
+        )
         
-        context_seq, _ = self.lstm(fused_input)
+        attn_output, attn_weights = self.attention(
+            query=lstm_output, 
+            key=lstm_output, 
+            value=lstm_output, 
+            attn_mask=attn_mask
+        )
         
-        return context_seq
+        combined = torch.cat([lstm_output, attn_output], dim=2)
+        final_context = F.relu(self.output_projector(combined))
+        
+        return final_context
 
 class Actor(nn.Module):
     def __init__(self, context_dim, action_dim, hidden_dim=128):

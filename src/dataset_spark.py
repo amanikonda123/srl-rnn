@@ -13,7 +13,6 @@ class SparkParquetDataset(Dataset):
         self.disease_dim = disease_dim
         
         print(f"Loading data from {file_path}...")
-
         if not os.path.exists(file_path):
             files = glob.glob(os.path.join(file_path, "part-*.parquet"))
             if not files:
@@ -36,7 +35,6 @@ class SparkParquetDataset(Dataset):
             self.diag_cols = ref_diag_cols
         else:
             self.diag_cols = [c for c in df.columns if c not in known_cols and (c.isdigit() or c.startswith('v') or c.startswith('V'))]
-
 
         if ref_med_cols is not None:
             self.med_cols = ref_med_cols
@@ -61,22 +59,25 @@ class SparkParquetDataset(Dataset):
             rel = hash(static_row['religion']) % 10 
             lang = hash(static_row['language']) % 5 
             static_vec = np.array([age, gender, eth, mar, rel, lang], dtype=np.float32)
-            
-            diag_vec = static_row.reindex(self.diag_cols, fill_value=0).values.astype(np.float32)
-            
-            vitals_seq = group.reindex(columns=self.vital_cols, fill_value=0).values.astype(np.float32)
+
+            diag_vec = static_row.reindex(self.diag_cols).fillna(0).values.astype(np.float32)
+
+            vitals_seq = group.reindex(columns=self.vital_cols).fillna(0).values.astype(np.float32)
             T = len(vitals_seq)
-            
-            raw_actions = group.reindex(columns=self.med_cols, fill_value=0).values.astype(np.float32)
+
+            raw_actions_df = group.reindex(columns=self.med_cols)
+
+            raw_actions_numeric = raw_actions_df.apply(pd.to_numeric, errors='coerce').fillna(0).values
+
+            raw_actions = (raw_actions_numeric > 0).astype(np.float32)
 
             actions = np.zeros((T, self.action_dim), dtype=np.float32)
-
             copy_width = min(raw_actions.shape[1], self.action_dim)
             actions[:, :copy_width] = raw_actions[:, :copy_width]
 
             reward_seq = group['reward'].values.astype(np.float32).reshape(-1, 1)
             term_seq = group['is_terminal'].values.astype(np.float32).reshape(-1, 1)
-            
+
             static_broad = np.tile(static_vec, (T, 1))
             state_seq = np.concatenate([vitals_seq, static_broad], axis=1)
             

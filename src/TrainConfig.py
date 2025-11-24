@@ -1,9 +1,9 @@
 import os
 
 class Config:
-    TRAIN_DIRECTORY = r"data\cohort_24h_srl_rnn\train.parquet"
-    TEST_DIRECTORY = r"data\cohort_24h_srl_rnn\test.parquet"
-    VAL_DIRECTORY = r"data\cohort_24h_srl_rnn\val.parquet"
+    TRAIN_DIRECTORY = r"data\cohort_24h_srl_rnn_new2\train.parquet"
+    TEST_DIRECTORY = r"data\cohort_24h_srl_rnn_new2\test.parquet"
+    VAL_DIRECTORY = r"data\cohort_24h_srl_rnn_new2\val.parquet"
     SAVE_PATH = './checkpoints'  
     
     STATE_DIM = 17  
@@ -19,10 +19,10 @@ class Config:
     GAMMA = 0.99         
     TAU = 0.005          
     
-    # The paper found optimal epsilor to be around 0.5
+    # The paper found optimal epsilor to be around 0.5 - 0.6
     # Higher epsilor mean means closer to doctor behavior
     # TODO: Test different values
-    EPSILON = 0.5        
+    EPSILON = 0.6        
     
     VAL_FREQ = 5
     

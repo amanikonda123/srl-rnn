@@ -10,7 +10,12 @@ class SRLRNNAgent:
         self.cfg = cfg
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         
-        self.encoder = LSTMEncoder(state_dim, disease_dim, cfg.HIDDEN_DIM, cfg.EMBED_DIM, cfg.ATTENTION_HEADS).to(self.device)
+        self.encoder = LSTMEncoder(
+            state_dim=state_dim, 
+            disease_dim=disease_dim, 
+            hidden_dim=cfg.HIDDEN_DIM, 
+            disease_embed_dim=cfg.EMBED_DIM
+        ).to(self.device)
     
         self.actor = Actor(cfg.HIDDEN_DIM, action_dim, cfg.HIDDEN_DIM).to(self.device)
         self.critic = Critic(cfg.HIDDEN_DIM, action_dim, cfg.HIDDEN_DIM).to(self.device)
@@ -64,9 +69,6 @@ class SRLRNNAgent:
             target_q_next = self.critic_tar(ctx_next_flat, next_action_tar)
             
             y = rew_flat + (1.0 - term_flat) * self.cfg.GAMMA * target_q_next
-            
-            # Clipping target Q-values to stabilize training
-            # Also implemented in the research paper
             y = torch.clamp(y, min=-15.0, max=15.0)
 
         current_q = self.critic(ctx_flat, act_doc_flat)
@@ -85,7 +87,6 @@ class SRLRNNAgent:
 
         for p in self.critic.parameters(): p.requires_grad = False
         
-
         pred_action = self.actor(ctx_flat_new)
         
         rl_val = self.critic(ctx_flat_new, pred_action)

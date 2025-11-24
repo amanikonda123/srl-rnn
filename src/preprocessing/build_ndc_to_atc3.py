@@ -7,7 +7,6 @@ RAW_DIR = "data/raw/mimic-iii-clinical-database-1.4"
 OUT_PATH = "data/aux/ndc_to_atc3.csv"
 
 def atc4_to_atc3(atc4: str) -> str:
-    """Convert ATC level-4 code to level-3 (first 4 chars)."""
     if not isinstance(atc4, str):
         return None
     atc4 = atc4.strip()

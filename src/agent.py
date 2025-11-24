@@ -10,7 +10,7 @@ class SRLRNNAgent:
         self.cfg = cfg
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         
-        self.encoder = LSTMEncoder(state_dim, disease_dim, cfg.HIDDEN_DIM, cfg.EMBED_DIM).to(self.device)
+        self.encoder = LSTMEncoder(state_dim, disease_dim, cfg.HIDDEN_DIM, cfg.EMBED_DIM, cfg.ATTENTION_HEADS).to(self.device)
     
         self.actor = Actor(cfg.HIDDEN_DIM, action_dim, cfg.HIDDEN_DIM).to(self.device)
         self.critic = Critic(cfg.HIDDEN_DIM, action_dim, cfg.HIDDEN_DIM).to(self.device)

@@ -7,10 +7,8 @@ import glob
 import warnings
 
 class SparkParquetDataset(Dataset):
-    def __init__(self, file_path, action_dim=180, disease_dim=2000):
-        """
-        file_path: Full path to the parquet directory (e.g., data/cohort/train.parquet)
-        """
+    def __init__(self, file_path, action_dim=180, disease_dim=2000, 
+                 ref_diag_cols=None, ref_med_cols=None):
         self.action_dim = action_dim
         self.disease_dim = disease_dim
         
@@ -24,13 +22,8 @@ class SparkParquetDataset(Dataset):
         else:
             df = pd.read_parquet(file_path)
 
-        """
-        df_columns = df.columns.tolist()
-        print("DataFrame Columns:", df_columns)
-        """
         possible_vitals = ['heart_rate', 'sbp', 'dbp', 'resp_rate', 'temp', 'temperature', 
                            'spo2', 'glucose', 'gcs', 'urine', 'urine_output', 'ph', 'fio2']
-        
         self.vital_cols = [c for c in df.columns if c.lower() in possible_vitals]
         
         known_cols = set(['subject_id', 'hadm_id', 'day_index', 'admittime', 'dischtime', 
@@ -39,12 +32,21 @@ class SparkParquetDataset(Dataset):
                           'rand', 'med_vector', 'diag_vector', 'height_cm', 'weight_kg'])
         known_cols.update(self.vital_cols)
         
-        self.diag_cols = [c for c in df.columns if c not in known_cols and not c.startswith('med_')]
-        
-        self.use_med_vector_col = 'med_vector' in df.columns
+        if ref_diag_cols is not None:
+            self.diag_cols = ref_diag_cols
+            print(f"  > Enforcing {len(self.diag_cols)} diagnosis columns from reference.")
+        else:
+            self.diag_cols = [c for c in df.columns if c not in known_cols and (c.isdigit() or c.startswith('v') or c.startswith('V'))]
+            print(f"  > Inferred {len(self.diag_cols)} diagnosis columns.")
 
-        df = df.sort_values(by=['hadm_id', 'day_index'])
+        if ref_med_cols is not None:
+            self.med_cols = ref_med_cols
+            print(f"  > Enforcing {len(self.med_cols)} medication columns from reference.")
+        else:
+            self.med_cols = [c for c in df.columns if c not in known_cols and c not in self.diag_cols]
+            print(f"  > Inferred {len(self.med_cols)} flattened medication columns.")
         
+        df = df.sort_values(by=['hadm_id', 'day_index'])
         self.trajectories = []
         grouped = df.groupby('hadm_id')
         
@@ -59,28 +61,17 @@ class SparkParquetDataset(Dataset):
             mar = hash(static_row['marital_status']) % 5
             rel = hash(static_row['religion']) % 10 
             lang = hash(static_row['language']) % 5 
-            
             static_vec = np.array([age, gender, eth, mar, rel, lang], dtype=np.float32)
             
-            diag_vec = static_row[self.diag_cols].fillna(0).values.astype(np.float32)
+            diag_vec = static_row.reindex(self.diag_cols, fill_value=0).values.astype(np.float32)
             
-            vitals_seq = group[self.vital_cols].fillna(0).values.astype(np.float32)
+            vitals_seq = group.reindex(columns=self.vital_cols, fill_value=0).values.astype(np.float32)
             T = len(vitals_seq)
-            actions = np.zeros((T, self.action_dim), dtype=np.float32)
-            
-            if self.use_med_vector_col:
-                med_indices_seq = group['med_vector'].values
-                for t, indices in enumerate(med_indices_seq):
-                    if indices is not None:
-                        for idx in indices:
-                            if idx < self.action_dim: actions[t, int(idx)] = 1.0
-            else:
-                pass 
+            actions = group.reindex(columns=self.med_cols, fill_value=0).values.astype(np.float32)
 
             reward_seq = group['reward'].values.astype(np.float32).reshape(-1, 1)
             term_seq = group['is_terminal'].values.astype(np.float32).reshape(-1, 1)
             
-
             static_broad = np.tile(static_vec, (T, 1))
             state_seq = np.concatenate([vitals_seq, static_broad], axis=1)
             

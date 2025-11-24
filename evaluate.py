@@ -75,7 +75,6 @@ def evaluate(checkpoint_name=None):
         agent.load_checkpoint(checkpoint_path)
     except RuntimeError as e:
         print(f"CRITICAL ERROR loading weights: {e}")
-        print("This usually means the Disease/Action dimensions in Train vs Test are still mismatched.")
         return
     
     agent.encoder.eval()

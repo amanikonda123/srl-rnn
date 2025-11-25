@@ -6,6 +6,10 @@ We rebuild the full pipeline—MIMIC-III cohort construction, feature engineerin
 This project was completed as part of CSE 6250: Big Data for Health, Fall 2025 at Georgia Tech.
 Link to Report: https://www.overleaf.com/read/tnvdzscyrbqm#dba5ef
 
+The datasets we used in this project are:
+  - MIMIC-III v1.4 (https://physionet.org/content/mimiciii/1.4/#files)
+  - mimic-III-10k (https://www.kaggle.com/datasets/bilal1907/mimic-iii-10k/data)
+
 ## Overview
 
 Our goals were to:

@@ -3,7 +3,6 @@
 This repository contains our end-to-end reproducibility study of SRL-RNN (Wang et al., KDD 2018), a framework for learning dynamic treatment regimes (DTRs) from ICU data using a combination of supervised learning and off-policy reinforcement learning.
 We rebuild the full pipeline—MIMIC-III cohort construction, feature engineering, actor–critic model implementation, and evaluation—and extend the original model with two modern sequence encoders: a Transformer and an LSTM with temporal attention.
 
-This project was completed as part of CSE 6250: Big Data for Health, Fall 2025 at Georgia Tech.
 Link to Report: https://www.overleaf.com/read/tnvdzscyrbqm#dba5ef
 
 The datasets we used in this project are:
